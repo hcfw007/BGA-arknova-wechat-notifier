@@ -80,6 +80,10 @@ WeChat bot that watches Board Game Arena (BGA) Ark Nova tables and @-mentions th
 
 **Key design detail:** `TableObserver` only knows BGA player names. `RoomWorker` is the layer that resolves them to WeChat contacts (via `config.playerMap`) when formatting the @-mention message.
 
+## Dependencies
+
+`@grpc/grpc-js` is pinned to `1.8.x` and must stay below `1.10`. The `wechaty-token` resolver used by `@juzi/wechaty-puppet-service` calls `listener.onSuccessfulResolution(addresses)` with plain `{ host, port }` addresses. grpc-js 1.10 switched that list to `Endpoint[]`, and 1.14 removed the method. On 1.14.7 the puppet never connects (`"callback" argument must be of type function` from `resolver-wechaty.js`, then `starting puppet ... timeout`). Unit tests do not exercise the puppet, so they will not catch this.
+
 ## Docker
 
 The `Dockerfile` is based on `node:20-alpine`. It swaps Alpine's package mirror to USTC, installs a native-build toolchain (`gcc`, `g++`, `make`, `python3`, plus `libsodium`, `ffmpeg`, font/SSL libs), then runs `npm install && npm run dist`. Entrypoint is `node ./dist/index.js`. No Puppeteer / Chromium setup — the current implementation does not use a browser.

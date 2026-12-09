@@ -21,7 +21,7 @@
   },
   "homepage": "https://github.com/hcfw007/BGA-arknova-wechat-notifier#readme",
   "dependencies": {
-    "@grpc/grpc-js": "1.14.7",
+    "@grpc/grpc-js": "1.8.22",
     "@juzi/wechaty": "^1.0.141",
     "@juzi/wechaty-puppet": "^1.0.132",
     "@juzi/wechaty-puppet-service": "^1.0.113",
