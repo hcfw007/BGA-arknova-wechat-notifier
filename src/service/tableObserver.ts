@@ -2,7 +2,7 @@ import { Contact } from "@juzi/wechaty"
 import axios, { AxiosInstance } from "axios"
 import { EventEmitter } from "events"
 import { getExpectedPlayers, resultFromTableInfo } from "../helper/bgaPayload"
-import { BgaGameState, BgaResponseError, BgaTableInfo, parseGameStatePage, parseTableInfoResponse } from "../helper/bgaResponse"
+import { BgaGameState, BgaResponseError, BgaTableInfo, parseGameStatePage, parseTableInfoResponse, parseTurnInfoResponse } from "../helper/bgaResponse"
 import { BgaCredentials, handshake } from "../helper/bgaSession"
 import { classifyObserverFailure, describeErrorSafely, retryDelayForFailure, ObserverFailure, sanitizeEndpoint } from "../helper/observerRetry"
 import { Logger } from "../helper/logger"
@@ -186,9 +186,7 @@ export class TableObserver extends EventEmitter {
       return
     }
 
-    for (const [id, player] of Object.entries(tableInfo.players)) {
-      this.playerIdToName[id] = player.fullname
-    }
+    this.updatePlayerNames(tableInfo)
 
     const expectedPlayers = getExpectedPlayers(tableInfo)
     if (expectedPlayers.length > 0) {
@@ -200,13 +198,14 @@ export class TableObserver extends EventEmitter {
     }
 
     this.gameUrl = this.gameUrlFor(tableInfo)
-    this.logger.info(`init: got table info, fetching game state from ${this.gameUrl}`)
+    const playerId = this.primaryPlayerIdOf(tableInfo)
+    this.logger.info(`init: got table info, fetching turn info for player ${playerId}`)
 
-    const state = await this.fetchGameState(cookie)
+    const activeIds = await this.fetchTurnInfo(cookie, token, playerId)
     if (this.closed || this.terminal) return
 
-    this.logger.info('init: got game state, ready')
-    this.applyState(state)
+    this.logger.info('init: got turn info, ready')
+    this.applyState(activeIds)
     this.ready = true
   }
 
@@ -294,14 +293,27 @@ export class TableObserver extends EventEmitter {
     return this.playerMap[player]
   }
 
-  private applyState(state: BgaGameState) {
-    const activeIds: readonly string[] = state.multiactive && state.multiactive.length > 0
-      ? state.multiactive
-      : state.active_player === undefined ? [] : [state.active_player]
+  private updatePlayerNames(tableInfo: BgaTableInfo): void {
+    for (const [id, player] of Object.entries(tableInfo.players)) {
+      this.playerIdToName[id] = player.fullname
+    }
+  }
 
-    this.currentPlayers = activeIds
-      .filter(id => id !== '' && id !== '0' && id !== '-1')
-      .map(id => this.playerIdToName[id] ?? id)
+  private primaryPlayerIdOf(tableInfo: BgaTableInfo): string {
+    const playerId = Object.keys(tableInfo.players)[0]
+    if (!playerId) {
+      throw new BgaResponseError('invalid_response', true, { stage: 'tableinfos', responseType: 'object', problem: 'players_missing' })
+    }
+    return playerId
+  }
+
+  private applyState(activeIds: readonly string[]): void {
+    const validIds = activeIds.filter(id => id !== '' && id !== '0' && id !== '-1')
+    const unknownIds = validIds.filter(id => this.playerIdToName[id] === undefined)
+    if (unknownIds.length > 0) {
+      this.logger.warn(`turninfo [table ${this.tableId}]: active player id(s) not in tableinfos: ${unknownIds.join(', ')}`)
+    }
+    this.currentPlayers = validIds.map(id => this.playerIdToName[id] ?? id)
   }
 
   private stopPolling() {
@@ -353,6 +365,8 @@ export class TableObserver extends EventEmitter {
       return
     }
 
+    this.updatePlayerNames(tableInfo)
+
     const expectedPlayers = getExpectedPlayers(tableInfo)
     if (expectedPlayers.length > 0) {
       const prevPlayers = this.currentPlayers
@@ -375,12 +389,13 @@ export class TableObserver extends EventEmitter {
       this.logger.info(`poll: game started, url=${this.gameUrl}`)
     }
 
-    // 进行中的桌子读不到 gamestate，通常意味着被重定向到登录页；parseGameStatePage 抛可重试错误以触发换会话
-    const state = await this.fetchGameState(cookie)
+    // BGA 匿名访问对局页会跳登录，改从 tablemanager turninfo 的 myturn 读行动玩家；异常或缺失本桌抛可重试错误
+    const playerId = this.primaryPlayerIdOf(tableInfo)
+    const activeIds = await this.fetchTurnInfo(cookie, token, playerId)
     if (this.closed || this.terminal) return
 
     const prevPlayers = this.currentPlayers
-    this.applyState(state)
+    this.applyState(activeIds)
     this.logger.info(`poll [table ${this.tableId}]: players=${this.currentPlayers?.join(', ')}`)
 
     if (prevPlayers) {
@@ -436,6 +451,36 @@ export class TableObserver extends EventEmitter {
       }
     )
     return parseTableInfoResponse(res.data)
+  }
+
+  private async fetchTurnInfo(cookie: string, token: string, playerId: string): Promise<string[]> {
+    const url = 'https://en.boardgamearena.com/tablemanager/tablemanager/tableinfos.html'
+    this.requestEndpoint = url
+    const res = await this.http.post(
+      url,
+      new URLSearchParams({
+        playerfilter: playerId,
+        turninfo: 'true',
+        matchmakingtables: 'false',
+      }).toString(),
+      {
+        headers: {
+          Cookie: cookie,
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-Request-Token': token,
+          Referer: `https://en.boardgamearena.com/table?table=${this.tableId}`,
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+        },
+      },
+    )
+    const activeIds = parseTurnInfoResponse(res.data, this.tableId)
+    if (activeIds.length === 0) {
+      this.logger.warn(`turninfo [table ${this.tableId}]: no player has myturn (playerfilter=${playerId})`)
+    } else if (activeIds.length > 1) {
+      this.logger.info(`turninfo [table ${this.tableId}]: ${activeIds.length} players have myturn: ${activeIds.join(', ')}`)
+    }
+    return activeIds
   }
 
   private async fetchGameState(cookie: string): Promise<BgaGameState> {

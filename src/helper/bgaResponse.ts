@@ -1,7 +1,7 @@
 import { BgaPlayerResult } from "./bgaPayload"
 
 export type BgaResponseReason = 'session_expired' | 'invalid_response' | 'bga_error' | 'bga_unavailable'
-export type BgaResponseStage = 'handshake' | 'tableinfos' | 'gamestate'
+export type BgaResponseStage = 'handshake' | 'tableinfos' | 'turninfo' | 'gamestate'
 export type BgaResponseType = 'null' | 'undefined' | 'empty_text' | 'html' | 'text' | 'array' | 'object' | 'other'
 
 export interface BgaResponseDetails {
@@ -98,16 +98,16 @@ function isSuccessStatus(status: unknown): boolean {
 }
 
 /** 只用原文做匹配，不把它放进错误对象 */
-function classifyApplicationFailure(payload: JsonObject, raw: unknown): BgaResponseError {
+function classifyApplicationFailure(stage: BgaResponseStage, payload: JsonObject, raw: unknown): BgaResponseError {
   const applicationCode = applicationCodeOf(payload)
   const errorText = errorTextOf(payload)
-  const details = { stage: 'tableinfos', responseType: describeResponseShape(raw), applicationCode } as const
+  const details = { stage, responseType: describeResponseShape(raw), applicationCode } as const
   if (applicationCode === SESSION_EXPIRED_CODE || SESSION_EXPIRED_MESSAGE.test(errorText)) {
     return new BgaResponseError('session_expired', true, details)
   }
   if (UNAVAILABLE_MESSAGE.test(errorText)) return new BgaResponseError('bga_unavailable', true, details)
   if (errorText.trim() !== '' || applicationCode !== undefined) return new BgaResponseError('bga_error', false, details)
-  return invalid('tableinfos', raw, 'failed_without_error')
+  return invalid(stage, raw, 'failed_without_error')
 }
 
 function safeLocation(value: unknown): string | undefined {
@@ -138,7 +138,7 @@ export function parseTableInfoResponse(raw: unknown): BgaTableInfo {
   if (!isObject(raw)) throw invalid('tableinfos', raw, 'not_object')
   const hasStatus = raw.status !== undefined
   if ((hasStatus && !isSuccessStatus(raw.status)) || (!hasStatus && errorTextOf(raw).trim() !== '')) {
-    throw classifyApplicationFailure(raw, raw)
+    throw classifyApplicationFailure('tableinfos', raw, raw)
   }
   const data = raw.data
   if (!isObject(data)) throw invalid('tableinfos', raw, 'data_missing')
@@ -153,6 +153,32 @@ export function parseTableInfoResponse(raw: unknown): BgaTableInfo {
     game_name: safeLocation(data.game_name),
     result: data.result,
   }
+}
+
+function isMyTurn(value: unknown): boolean {
+  return value === '1' || value === 1 || value === true
+}
+
+export function parseTurnInfoResponse(raw: unknown, tableId: string): string[] {
+  if (!isObject(raw)) throw invalid('turninfo', raw, 'not_object')
+  const hasStatus = raw.status !== undefined
+  if ((hasStatus && !isSuccessStatus(raw.status)) || (!hasStatus && errorTextOf(raw).trim() !== '')) {
+    throw classifyApplicationFailure('turninfo', raw, raw)
+  }
+  const tables = isObject(raw.data) ? raw.data.tables : undefined
+  if (!isObject(tables)) throw invalid('turninfo', raw, 'tables_missing')
+  const table = Object.prototype.hasOwnProperty.call(tables, tableId) ? tables[tableId] : undefined
+  if (!isObject(table)) throw invalid('turninfo', raw, 'table_missing')
+  const players = table.players
+  if (!isObject(players)) throw invalid('turninfo', raw, 'players_invalid')
+  const activeIds: string[] = []
+  for (const [key, player] of Object.entries(players)) {
+    if (!isObject(player)) throw invalid('turninfo', raw, 'players_invalid')
+    if (!isMyTurn(player.myturn)) continue
+    const rawId = playerIdOf(player.id)
+    activeIds.push(rawId !== undefined && rawId !== '' ? rawId : key)
+  }
+  return activeIds
 }
 
 export function extractRequestToken(raw: unknown): string {

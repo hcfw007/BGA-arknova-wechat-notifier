@@ -18,6 +18,9 @@ const flushAsync = async (): Promise<void> => {
   await new Promise<void>(resolve => setImmediate(resolve))
 }
 
+const TABLE_INFO_URL = '/table/table/tableinfos.html'
+const TURN_INFO_URL = '/tablemanager/tablemanager/tableinfos.html'
+
 const readyTableInfo = {
   status: 'ongoing',
   players: { '7': { fullname: 'Player', table_status: 'expected' } },
@@ -42,7 +45,7 @@ describe('TableObserver retry lifecycle', () => {
     let initialTableInfo = true
     let failuresRemaining = 5
     internals.http.defaults.adapter = async config => {
-      if (config.url?.includes('tableinfos.html')) {
+      if (config.url?.includes(TABLE_INFO_URL)) {
         tableInfoRequests++
         if (initialTableInfo) {
           initialTableInfo = false
@@ -99,12 +102,12 @@ describe('TableObserver retry lifecycle', () => {
     timers.reset()
   })
 
-  it('parses the initial game state and emits a move after the active player changes', async (context) => {
+  it('parses the initial turn info and emits a move after the active player changes', async (context) => {
     const timers = context.mock.timers as unknown as FakeTimers
     timers.enable({ apis: ['setTimeout', 'Date'], now: 60_000 })
     const observer = new TableObserver('active-game')
     const internals = observer as unknown as ObserverInternals
-    let gameStateRequests = 0
+    let turnInfoRequests = 0
     const tableInfo = {
       status: 'ongoing',
       players: { '1': { fullname: 'Alice' }, '2': { fullname: 'Bob' } },
@@ -112,11 +115,25 @@ describe('TableObserver retry lifecycle', () => {
       game_name: 'arknova',
     }
     internals.http.defaults.adapter = async config => {
-      if (config.url?.includes('tableinfos.html')) return makeResponse(config, { data: tableInfo })
-      if (config.url?.includes('/arknova/')) {
-        gameStateRequests++
-        const activePlayer = gameStateRequests === 1 ? '1' : '2'
-        return makeResponse(config, `prefix "gamestate":{"active_player":"${activePlayer}"} suffix`)
+      if (config.url?.includes(TABLE_INFO_URL)) return makeResponse(config, { data: tableInfo })
+      if (config.url?.includes(TURN_INFO_URL)) {
+        turnInfoRequests++
+        const aliceTurn = turnInfoRequests === 1 ? '1' : '0'
+        const bobTurn = turnInfoRequests === 1 ? '0' : '1'
+        return makeResponse(config, {
+          status: 1,
+          data: {
+            tables: {
+              'active-game': {
+                id: 'active-game',
+                players: {
+                  '1': { id: '1', fullname: 'Alice', myturn: aliceTurn },
+                  '2': { id: '2', fullname: 'Bob', myturn: bobTurn },
+                },
+              },
+            },
+          },
+        })
       }
       return makeResponse(config, 'requestToken: ' + 'f'.repeat(64), 200, { 'set-cookie': ['sid=safe; Path=/'] })
     }
@@ -128,8 +145,78 @@ describe('TableObserver retry lifecycle', () => {
     await flushAsync()
 
     assert.deepEqual(await moves, ['Bob'])
-    assert.equal(gameStateRequests, 2)
+    assert.equal(turnInfoRequests, 2)
     assert.deepEqual(observer.currentPlayers, ['Bob'])
+    observer.close()
+    timers.reset()
+  })
+
+  it('POSTs tablemanager turninfo with playerfilter, turninfo=true, and X-Request-Token and emits newPlayerMove', async (context) => {
+    const timers = context.mock.timers as unknown as FakeTimers
+    timers.enable({ apis: ['setTimeout', 'Date'], now: 65_000 })
+    const token = 'c'.repeat(64)
+    const observer = new TableObserver('955409447')
+    const internals = observer as unknown as ObserverInternals
+    const turnRequests: Array<{ method?: string; data?: unknown; token?: unknown; referer?: unknown }> = []
+    let pollRound = 0
+    internals.http.defaults.adapter = async config => {
+      if (config.url?.includes(TABLE_INFO_URL)) {
+        pollRound++
+        return makeResponse(config, {
+          status: 1,
+          data: {
+            status: 'asyncplay',
+            gameserver: '1',
+            game_name: 'arknova',
+            players: pollRound === 1
+              ? { '94060426': { fullname: 'Terryruiyangl' } }
+              : { '94060426': { fullname: 'Terryruiyangl' }, '94073546': { fullname: 'Theim' } },
+          },
+        })
+      }
+      if (config.url?.includes(TURN_INFO_URL)) {
+        turnRequests.push({
+          method: config.method,
+          data: config.data,
+          token: config.headers['X-Request-Token'],
+          referer: config.headers.Referer,
+        })
+        const first = turnRequests.length === 1
+        return makeResponse(config, {
+          status: 1,
+          data: {
+            tables: {
+              '955409447': {
+                id: '955409447',
+                players: {
+                  '94060426': { id: '94060426', fullname: 'Terryruiyangl', myturn: first ? '1' : '0' },
+                  '94073546': { id: '94073546', fullname: 'Theim', myturn: first ? '0' : '1' },
+                },
+              },
+            },
+          },
+        })
+      }
+      return makeResponse(config, `requestToken: '${token}'`, 200, { 'set-cookie': ['sid=safe; Path=/'] })
+    }
+    const moves = new Promise<string[]>(resolve => observer.once('newPlayerMove', resolve))
+
+    await observer.init()
+    assert.deepEqual(observer.currentPlayers, ['Terryruiyangl'])
+    timers.tick(60_000)
+    await flushAsync()
+
+    assert.deepEqual(await moves, ['Theim'])
+    assert.equal(turnRequests.length, 2)
+    for (const req of turnRequests) {
+      assert.equal(req.method?.toLowerCase(), 'post')
+      const params = new URLSearchParams(String(req.data ?? ''))
+      assert.equal(params.get('playerfilter'), '94060426')
+      assert.equal(params.get('turninfo'), 'true')
+      assert.equal(params.get('matchmakingtables'), 'false')
+      assert.equal(req.token, token)
+      assert.equal(req.referer, 'https://en.boardgamearena.com/table?table=955409447')
+    }
     observer.close()
     timers.reset()
   })
@@ -165,7 +252,7 @@ describe('TableObserver retry lifecycle', () => {
         firstRequest = false
         throw makeHttpError(config, 503)
       }
-      if (config.url?.includes('tableinfos.html')) return makeResponse(config, { data: readyTableInfo })
+      if (config.url?.includes(TABLE_INFO_URL)) return makeResponse(config, { data: readyTableInfo })
       return makeResponse(config, 'requestToken: ' + 'b'.repeat(64), 200, { 'set-cookie': ['sid=safe; Path=/'] })
     }
     const events: string[] = []
@@ -221,7 +308,7 @@ describe('TableObserver retry lifecycle', () => {
     const internals = observer as unknown as ObserverInternals
     let initialTableInfo = true
     internals.http.defaults.adapter = async config => {
-      if (config.url?.includes('tableinfos.html')) {
+      if (config.url?.includes(TABLE_INFO_URL)) {
         if (initialTableInfo) {
           initialTableInfo = false
           return makeResponse(config, { data: readyTableInfo })
@@ -291,7 +378,7 @@ describe('TableObserver retry lifecycle', () => {
     const internals = observer as unknown as ObserverInternals
     let tableInfoRequests = 0
     internals.http.defaults.adapter = async config => {
-      if (config.url?.includes('tableinfos.html')) {
+      if (config.url?.includes(TABLE_INFO_URL)) {
         tableInfoRequests++
         // 原先用 { data: {} } 模拟永久错误；空 data 现在归为可恢复的坏响应，永久场景改用真实 HTTP 403
         if (tableInfoRequests === 1) throw makeHttpError(config, 403)
@@ -324,7 +411,7 @@ describe('TableObserver retry lifecycle', () => {
     let requests = 0
     internals.http.defaults.adapter = async config => {
       requests++
-      if (config.url?.includes('tableinfos.html')) return makeResponse(config, { data: { status: 'finished' } })
+      if (config.url?.includes(TABLE_INFO_URL)) return makeResponse(config, { data: { status: 'finished' } })
       return makeResponse(config, 'requestToken: ' + 'e'.repeat(64), 200, { 'set-cookie': ['sid=safe; Path=/'] })
     }
     let endEvents = 0
@@ -345,7 +432,7 @@ describe('TableObserver retry lifecycle', () => {
     const observer = new TableObserver('missing-table')
     const internals = observer as unknown as ObserverInternals
     internals.http.defaults.adapter = async config => {
-      if (config.url?.includes('tableinfos.html')) return makeResponse(config, { status: 0, error: 'This table does not exist', code: 100 })
+      if (config.url?.includes(TABLE_INFO_URL)) return makeResponse(config, { status: 0, error: 'This table does not exist', code: 100 })
       return makeResponse(config, 'requestToken: ' + 'd'.repeat(64))
     }
     const paused = new Promise<{ reason: string; applicationCode?: string; status?: number }>(resolve => observer.once('paused', resolve))

@@ -31,6 +31,8 @@ interface FailureEvent {
   manual?: boolean
 }
 
+const TABLE_INFO_URL = '/table/table/tableinfos.html'
+const TURN_INFO_URL = '/tablemanager/tablemanager/tableinfos.html'
 const SESSION_MESSAGE = 'Invalid session information for this action. Please try reloading the page or logging in again'
 const SECRET_COOKIE = 'bga_secret=top-secret-session'
 const flushAsync = async (): Promise<void> => {
@@ -79,7 +81,7 @@ describe('TableObserver BGA response failures', () => {
     let handshakes = 0
     const tableInfoHeaders: Array<{ cookie: string; token: string }> = []
     setAdapter(observer, async config => {
-      if (!config.url?.includes('tableinfos.html')) return tokenPage(config, ++handshakes)
+      if (!config.url?.includes(TABLE_INFO_URL)) return tokenPage(config, ++handshakes)
       tableInfoHeaders.push({ cookie: String(config.headers.Cookie), token: String(config.headers['X-Request-Token']) })
       return makeResponse(config, tableInfoHeaders.length === 1 ? { status: 0, error: SESSION_MESSAGE, code: 806 } : { data: waitingTable })
     })
@@ -122,7 +124,7 @@ describe('TableObserver BGA response failures', () => {
     let tableInfoRequests = 0
     const sessionFailures = [{ status: 0, error: SESSION_MESSAGE, code: '806' }, { status: '0', error: SESSION_MESSAGE }, { status: 0, error_code: 806 }]
     setAdapter(observer, async config => {
-      if (!config.url?.includes('tableinfos.html')) return tokenPage(config, ++handshakes)
+      if (!config.url?.includes(TABLE_INFO_URL)) return tokenPage(config, ++handshakes)
       tableInfoRequests++
       const failure = tableInfoRequests > 1 ? sessionFailures[tableInfoRequests - 2] : undefined
       return makeResponse(config, failure ?? { data: waitingTable })
@@ -157,7 +159,7 @@ describe('TableObserver BGA response failures', () => {
     for (const payload of badTableInfos) {
       const observer = new TableObserver('bad-tableinfo')
       captureLogs(observer)
-      setAdapter(observer, async config => config.url?.includes('tableinfos.html') ? makeResponse(config, payload) : tokenPage(config, 1))
+      setAdapter(observer, async config => config.url?.includes(TABLE_INFO_URL) ? makeResponse(config, payload) : tokenPage(config, 1))
       const retry = nextFailure(observer, 'retrying')
       await observer.init()
       const event = await retry
@@ -174,13 +176,21 @@ describe('TableObserver BGA response failures', () => {
     observer.close()
   })
 
-  it('retries missing or malformed game state pages instead of reporting recovery', async () => {
-    for (const page of ['<html>login</html>', 'x "gamestate":{broken} y', 'x "gamestate":{} y', null]) {
-      const observer = new TableObserver('bad-gamestate')
+  it('retries missing or malformed turninfo responses instead of reporting recovery', async () => {
+    const badTurnInfos: unknown[] = [
+      null,
+      '<html>login</html>',
+      { status: 0 },
+      { status: 1, data: {} },
+      { status: 1, data: { tables: { other: { players: {} } } } },
+      { status: 1, data: { tables: { 'bad-turninfo': { players: null } } } },
+    ]
+    for (const payload of badTurnInfos) {
+      const observer = new TableObserver('bad-turninfo')
       captureLogs(observer)
       setAdapter(observer, async config => {
-        if (config.url?.includes('tableinfos.html')) return makeResponse(config, { status: 1, data: activeTable })
-        if (config.url?.includes('/arknova')) return makeResponse(config, page)
+        if (config.url?.includes(TABLE_INFO_URL)) return makeResponse(config, { status: 1, data: activeTable })
+        if (config.url?.includes(TURN_INFO_URL)) return makeResponse(config, payload)
         return tokenPage(config, 1)
       })
       let recovered = 0
@@ -189,7 +199,7 @@ describe('TableObserver BGA response failures', () => {
       await observer.init()
       const event = await retry
       observer.close()
-      assert.equal(event.reason, 'invalid_response')
+      assert.equal(event.reason, 'invalid_response', `payload ${JSON.stringify(payload)}`)
       assert.equal(recovered, 0)
       assert.equal(observer.ready, false)
     }
@@ -220,7 +230,7 @@ describe('TableObserver BGA response failures', () => {
     const observer = new TableObserver('forbidden', {}, SECRET_COOKIE)
     const logger = captureLogs(observer)
     setAdapter(observer, async config => {
-      if (!config.url?.includes('tableinfos.html')) return tokenPage(config, 1)
+      if (!config.url?.includes(TABLE_INFO_URL)) return tokenPage(config, 1)
       const response = { ...makeResponse(config, { secret: 'body-secret Authorization: Bearer abc' }), status: 403 }
       throw new AxiosError(`forbidden ${SECRET_COOKIE}`, 'ERR_BAD_REQUEST', config, undefined, response)
     })
@@ -267,7 +277,7 @@ describe('TableObserver finished table results', () => {
     const observer = new TableObserver('finished-with-result')
     captureLogs(observer)
     setAdapter(observer, async config =>
-      config.url?.includes('tableinfos.html')
+      config.url?.includes(TABLE_INFO_URL)
         ? makeResponse(config, { status: 1, data: finishedWithResult })
         : tokenPage(config, 1))
     const ended = endResult(observer)
@@ -290,16 +300,27 @@ describe('TableObserver finished table results', () => {
     let tableInfoRequests = 0
     let gameStateRequests = 0
     setAdapter(observer, async config => {
-      if (config.url?.includes('tableinfos.html')) {
+      if (config.url?.includes(TABLE_INFO_URL)) {
         tableInfoRequests++
         // 第二轮起终局不再带 data.result，只能回退到 gamestate 页面刮结果
         return makeResponse(config, { status: 1, data: tableInfoRequests === 1 ? activeTable : { status: 'finished', players: { '1': { fullname: 'Alice' } } } })
       }
+      if (config.url?.includes(TURN_INFO_URL)) {
+        return makeResponse(config, {
+          status: 1,
+          data: {
+            tables: {
+              'finished-fallback': {
+                id: 'finished-fallback',
+                players: { '1': { id: '1', fullname: 'Alice', myturn: '1' } },
+              },
+            },
+          },
+        })
+      }
       if (config.url?.includes('/arknova')) {
         gameStateRequests++
-        return makeResponse(config, gameStateRequests === 1
-          ? 'prefix "gamestate":{"active_player":"1"} suffix'
-          : 'prefix "gamestate":{"args":{"result":[{"name":"Alice","score":"120","score_aux":"0","gamerank":"1"}]}} suffix')
+        return makeResponse(config, 'prefix "gamestate":{"args":{"result":[{"name":"Alice","score":"120","score_aux":"0","gamerank":"1"}]}} suffix')
       }
       return tokenPage(config, 1)
     })
@@ -311,6 +332,7 @@ describe('TableObserver finished table results', () => {
 
     // gamestate 回退路径原样透传 args.result，不做 tableinfos 路径的 gamerank→rank 映射
     assert.deepEqual(await ended, [{ name: 'Alice', score: '120', score_aux: '0', gamerank: '1' }])
+    assert.equal(gameStateRequests, 1)
     observer.close()
     timers.reset()
   })
@@ -319,7 +341,7 @@ describe('TableObserver finished table results', () => {
     const observer = new TableObserver('finished-empty')
     captureLogs(observer)
     setAdapter(observer, async config =>
-      config.url?.includes('tableinfos.html')
+      config.url?.includes(TABLE_INFO_URL)
         ? makeResponse(config, { status: 1, data: { status: 'finished', players: { '1': { fullname: 'Alice' } } } })
         : tokenPage(config, 1))
     const ended = endResult(observer)
@@ -334,7 +356,7 @@ describe('TableObserver finished table results', () => {
     const observer = new TableObserver('no-game-location')
     captureLogs(observer)
     setAdapter(observer, async config =>
-      config.url?.includes('tableinfos.html')
+      config.url?.includes(TABLE_INFO_URL)
         ? makeResponse(config, { status: 1, data: { status: 'asyncplay', players: { '1': { fullname: 'Alice' } } } })
         : tokenPage(config, 1))
     const retry = nextFailure(observer, 'retrying')

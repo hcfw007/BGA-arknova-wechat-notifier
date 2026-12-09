@@ -6,6 +6,7 @@ import {
   extractRequestToken,
   parseGameStatePage,
   parseTableInfoResponse,
+  parseTurnInfoResponse,
 } from '../src/helper/bgaResponse'
 
 const ongoing = { status: 'asyncplay', players: { '1': { fullname: 'Alice' } }, gameserver: '1', game_name: 'arknova' }
@@ -75,6 +76,125 @@ describe('BGA tableinfos response validation', () => {
 
   it('sanitizes application codes', () => {
     assert.equal(rejection(() => parseTableInfoResponse({ status: 0, error: 'x', code: 'token=secret value' })).details.applicationCode, 'unrecognized')
+  })
+})
+
+describe('BGA turninfo response validation', () => {
+  it('picks the target table among multiple tables and returns active player ids', () => {
+    const payload = {
+      status: 1,
+      data: {
+        tables: {
+          '111': {
+            id: '111',
+            players: { '99': { id: '99', fullname: 'Other', myturn: '1' } },
+          },
+          '955409447': {
+            id: '955409447',
+            players: {
+              '94060426': { id: '94060426', fullname: 'Terryruiyangl', myturn: '1' },
+              '94073546': { id: '94073546', fullname: 'Theim', myturn: '0' },
+            },
+          },
+        },
+      },
+    }
+    assert.deepEqual(parseTurnInfoResponse(payload, '955409447'), ['94060426'])
+  })
+
+  it('supports multiple simultaneous myturn values and normalizes ids to strings', () => {
+    const payload = {
+      status: 1,
+      data: {
+        tables: {
+          '955': {
+            players: {
+              '10': { id: 10, myturn: '1' },
+              '20': { myturn: 1 },
+              '30': { id: '30', myturn: true },
+              '40': { id: '40', myturn: '0' },
+              '50': { id: '50', myturn: false },
+              '60': { id: '60', myturn: 0 },
+            },
+          },
+        },
+      },
+    }
+    assert.deepEqual(parseTurnInfoResponse(payload, '955'), ['10', '20', '30'])
+  })
+
+  it('returns an empty list when no player has myturn', () => {
+    const payload = {
+      status: 1,
+      data: {
+        tables: {
+          '955': {
+            players: {
+              '1': { id: '1', myturn: '0' },
+              '2': { id: '2', myturn: '0' },
+            },
+          },
+        },
+      },
+    }
+    assert.deepEqual(parseTurnInfoResponse(payload, '955'), [])
+  })
+
+  it('treats code 806 and session messages as retryable session_expired with stage turninfo', () => {
+    const message = 'Invalid session information for this action. Please try reloading the page or logging in again'
+    for (const payload of [
+      { status: 0, error: message, code: 806 },
+      { status: '0', error: 'x', code: '806' },
+      { status: 0, error: message },
+    ]) {
+      const error = rejection(() => parseTurnInfoResponse(payload, '955'))
+      assert.equal(error.reason, 'session_expired')
+      assert.equal(error.retryable, true)
+      assert.equal(error.details.stage, 'turninfo')
+    }
+    assert.equal(rejection(() => parseTurnInfoResponse({ status: 0, error: message, code: 806 }, '955')).details.applicationCode, '806')
+  })
+
+  it('pauses on business errors and retries maintenance notices with stage turninfo', () => {
+    const business = rejection(() => parseTurnInfoResponse({ status: 0, error: 'Unknown player secret', code: 100 }, '955'))
+    assert.equal(business.reason, 'bga_error')
+    assert.equal(business.retryable, false)
+    assert.equal(business.details.stage, 'turninfo')
+    assert.equal(business.details.applicationCode, '100')
+    assert.ok(!business.message.includes('secret'))
+
+    const maintenance = rejection(() => parseTurnInfoResponse({ status: 0, error: 'Server is busy, try again later' }, '955'))
+    assert.equal(maintenance.reason, 'bga_unavailable')
+    assert.equal(maintenance.retryable, true)
+    assert.equal(maintenance.details.stage, 'turninfo')
+  })
+
+  it('classifies malformed turninfo payloads as retryable invalid_response with stage turninfo', () => {
+    const cases: Array<[unknown, string]> = [
+      [null, 'not_object'],
+      [undefined, 'not_object'],
+      ['', 'not_object'],
+      ['<html>login</html>', 'not_object'],
+      [[], 'not_object'],
+      [42, 'not_object'],
+      [{ status: 0 }, 'failed_without_error'],
+      [{}, 'tables_missing'],
+      [{ status: 1 }, 'tables_missing'],
+      [{ status: 1, data: {} }, 'tables_missing'],
+      [{ status: 1, data: { tables: [] } }, 'tables_missing'],
+      [{ status: 1, data: { tables: { 'other': { players: {} } } } }, 'table_missing'],
+      [{ status: 1, data: { tables: { '955': null } } }, 'table_missing'],
+      [{ status: 1, data: { tables: { '955': {} } } }, 'players_invalid'],
+      [{ status: 1, data: { tables: { '955': { players: [] } } } }, 'players_invalid'],
+      [{ status: 1, data: { tables: { '955': { players: { '1': null } } } } }, 'players_invalid'],
+    ]
+    for (const [payload, problem] of cases) {
+      const error = rejection(() => parseTurnInfoResponse(payload, '955'))
+      assert.equal(error.reason, 'invalid_response')
+      assert.equal(error.retryable, true)
+      assert.equal(error.details.stage, 'turninfo')
+      assert.equal(error.details.problem, problem)
+    }
   })
 })
 
